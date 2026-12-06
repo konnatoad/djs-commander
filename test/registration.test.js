@@ -3,10 +3,11 @@ const { test, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
+const { execFile } = require('node:child_process');
 const path = require('node:path');
 const { PermissionFlagsBits } = require('discord.js');
 const { CommandHandler } = require('../dist/index.js');
-const { fakeClient, fakeLogger, until } = require('./fakeClient');
+const { fakeClient, fakeLogger, chatInput, until } = require('./fakeClient');
 
 const folders = [];
 after(() => folders.forEach((folder) => fs.rmSync(folder, { recursive: true, force: true })));
@@ -15,8 +16,8 @@ after(() => folders.forEach((folder) => fs.rmSync(folder, { recursive: true, for
 function commandFiles(commands) {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'djs-commander-'));
   folders.push(folder);
-  for (const { deleted, ...data } of commands) {
-    const file = `module.exports = { data: ${JSON.stringify(data)}, run() {}, deleted: ${Boolean(deleted)} };`;
+  for (const { deleted, devOnly, ...data } of commands) {
+    const file = `module.exports = { data: ${JSON.stringify(data)}, run() {}, deleted: ${Boolean(deleted)}, devOnly: ${Boolean(devOnly)} };`;
     fs.writeFileSync(path.join(folder, `${data.name}-${data.type ?? 1}.js`), file);
   }
   return folder;
@@ -30,7 +31,8 @@ async function start(client, commands, options = {}) {
   new CommandHandler({ client, commandsPath: commandFiles(commands), logger, ...options.handler });
   client.emit('clientReady', client);
   await until(() => manager.calls.filter(([call]) => call === 'fetch').length > fetches, 'the fetch');
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  // the fake client only awaits promises, so one macrotask lets the registration finish
+  await new Promise((resolve) => setImmediate(resolve));
   return logger;
 }
 
@@ -160,7 +162,7 @@ test('only sends the fields Discord stores', async () => {
   const folder = commandFiles([]);
   fs.writeFileSync(
     path.join(folder, 'ping.js'),
-    `module.exports = { data: ${JSON.stringify(ping)}, run() {}, autocomplete() {}, devOnly: true, testOnly: true };`
+    `module.exports = { data: ${JSON.stringify(ping)}, run() {}, autocomplete() {}, testOnly: true };`
   );
   let sent;
   const manager = client.application.commands;
@@ -176,15 +178,127 @@ test('logs a failed registration instead of throwing', async () => {
   const client = fakeClient();
   client.application.commands.failNextSet = true;
   const logger = await start(client, [ping]);
-  assert.deepEqual(logger.lines, [['error', "Couldn't register commands: Error: Missing Access"]]);
+  assert.deepEqual(logger.lines, [['error', "Couldn't register commands (global): Error: Missing Access"]]);
 });
 
-test('registers in the test server when one is given', async () => {
-  const client = fakeClient();
-  const guild = fakeClient({ existing: [{ name: 'old', description: 'Gone' }] }).application;
+/** A fake client whose guild '123' has its own command list, like the real one. */
+function clientWithGuild({ guild: guildExisting = [], global: existing = [] } = {}) {
+  const client = fakeClient({ existing });
+  const guild = fakeClient({ existing: guildExisting }).application;
   client.guilds = { fetch: async (id) => (id === '123' ? guild : null) };
-  const logger = await start(client, [ping], { manager: guild.commands, handler: { testServer: '123' } });
-  assert.deepEqual(guild.commands.names(), ['ping']);
-  assert.deepEqual(sets(client.application.commands), []);
-  assert.deepEqual(logged(logger), ['✅ Registered command "ping".', '🗑 Removed command "old".']);
+  return { client, global: client.application.commands, guild: guild.commands };
+}
+
+const secret = { name: 'secret', description: 'Dev only', devOnly: true };
+const inGuild = (client, guild, commands) =>
+  start(client, commands, { manager: guild, handler: { testServer: '123' } });
+
+/** Starts a bot in its own node process and returns how it ended, for startup failures. */
+function startBot(commands, testServer) {
+  const script = `
+    const { CommandHandler } = require(${JSON.stringify(path.join(__dirname, '../dist/index.js'))});
+    const { fakeClient } = require(${JSON.stringify(path.join(__dirname, 'fakeClient.js'))});
+    const client = fakeClient();
+    new CommandHandler({ client, commandsPath: ${JSON.stringify(commandFiles(commands))}, testServer: ${JSON.stringify(testServer)} });
+    client.emit('clientReady', client);
+    setTimeout(() => console.log('registered:', client.application.commands.names().join(',')), 200);
+  `;
+  return new Promise((resolve) =>
+    execFile(process.execPath, ['-e', script], (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr }))
+  );
+}
+
+test('registers devOnly commands in the test server only', async () => {
+  const { client, global, guild } = clientWithGuild();
+  const logger = await inGuild(client, guild, [ping, secret]);
+  assert.deepEqual(global.names(), ['ping']);
+  assert.deepEqual(guild.names(), ['secret']);
+  assert.deepEqual(logged(logger), ['✅ Registered command "ping".', '✅ Registered command "secret".']);
+});
+
+test('moves a command from global to the test server when it becomes devOnly', async () => {
+  const { client, global, guild } = clientWithGuild({ global: [ping, secret] });
+  const logger = await inGuild(client, guild, [ping, secret]);
+  assert.deepEqual(global.names(), ['ping']);
+  assert.deepEqual(guild.names(), ['secret']);
+  assert.deepEqual(logged(logger), ['🗑 Removed command "secret".', '✅ Registered command "secret".']);
+});
+
+test('removes a command from the test server when it stops being devOnly', async () => {
+  const { client, global, guild } = clientWithGuild({ guild: [secret, { name: 'old', description: 'Gone' }] });
+  const logger = await inGuild(client, guild, [ping, { ...secret, devOnly: false }]);
+  assert.deepEqual(global.names(), ['ping', 'secret']);
+  assert.deepEqual(guild.names(), []);
+  assert.deepEqual(logged(logger), [
+    '✅ Registered command "ping".',
+    '✅ Registered command "secret".',
+    '🗑 Removed command "secret".',
+    '🗑 Removed command "old".',
+  ]);
+});
+
+test('sends nothing on the next start with devOnly commands', async () => {
+  const { client, global, guild } = clientWithGuild();
+  await inGuild(client, guild, [ping, secret]);
+  const logger = await inGuild(client, guild, [ping, secret]);
+  assert.equal(sets(global).length, 1);
+  assert.equal(sets(guild).length, 1);
+  assert.deepEqual(logger.lines, []);
+});
+
+test('changes nothing when the test server cannot be reached', async () => {
+  const { client, global } = clientWithGuild({ global: [ping, secret] });
+  client.guilds = { fetch: async () => Promise.reject(new Error('Missing Access')) };
+  const logger = await start(client, [ping, secret], { handler: { testServer: '123' } });
+  assert.deepEqual(sets(global), []);
+  assert.deepEqual(logger.lines, [['error', "Couldn't register commands (test server): Error: Missing Access"]]);
+});
+
+test('a devOnly command without a test server stops startup', async () => {
+  const { code, stdout, stderr } = await startBot([ping, secret]);
+  assert.notEqual(code, 0);
+  assert.equal(stdout, '');
+  assert.match(stderr, /Command "secret" is devOnly, so "testServer" is required/);
+});
+
+test('a deleted devOnly command needs no test server', async () => {
+  const client = fakeClient();
+  const logger = await start(client, [ping, { ...secret, deleted: true }]);
+  assert.deepEqual(client.application.commands.names(), ['ping']);
+  assert.deepEqual(logged(logger), ['✅ Registered command "ping".']);
+});
+
+test('an Entry Point command cannot be devOnly', async () => {
+  const { code, stderr } = await startBot([{ type: 4, name: 'launch', description: 'Start', handler: 2, devOnly: true }], '123');
+  assert.notEqual(code, 0);
+  assert.match(stderr, /Command "launch" is an Entry Point command, so it can't be devOnly/);
+});
+
+test('compares against what Discord returns, not the manager cache', async () => {
+  const client = fakeClient({ existing: [ping] });
+  const manager = client.application.commands;
+  manager.fetch = async () => (manager.calls.push(['fetch']), new Map());
+  const logger = await start(client, [ping]);
+  assert.deepEqual(logged(logger), ['✅ Registered command "ping".']);
+});
+
+test('a devOnly command only runs in the test server', async () => {
+  const { client, guild } = clientWithGuild();
+  const folder = commandFiles([]);
+  fs.writeFileSync(
+    path.join(folder, 'secret.js'),
+    `module.exports = { data: ${JSON.stringify(secret)}, run({ interaction }) { interaction.calls.push('ran'); }, devOnly: true };`
+  );
+  const logger = fakeLogger();
+  new CommandHandler({ client, commandsPath: folder, logger, testServer: '123' });
+  client.emit('clientReady', client);
+  await until(() => client.listenerCount('interactionCreate') > 0, 'command listeners');
+  const elsewhere = chatInput('secret', { commandGuildId: null });
+  const inTestServer = chatInput('secret', { commandGuildId: '123' });
+  client.emit('interactionCreate', elsewhere);
+  client.emit('interactionCreate', inTestServer);
+  await until(() => inTestServer.calls.length, 'the command');
+  assert.deepEqual(elsewhere.calls, []);
+  assert.deepEqual(inTestServer.calls, ['ran']);
+  assert.match(logger.lines.find(([level]) => level === 'warn')[1], /"secret" is devOnly and was used outside the test server/);
 });

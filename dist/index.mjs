@@ -173,15 +173,9 @@ import { ApplicationCommandType as ApplicationCommandType2 } from "discord.js";
 // src/utils/getAppCommands.ts
 function getAppCommands(client, guildId) {
   return __async(this, null, function* () {
-    let applicationCommands;
-    if (guildId) {
-      const guild = yield client.guilds.fetch(guildId);
-      applicationCommands = guild.commands;
-    } else {
-      applicationCommands = client.application.commands;
-    }
-    yield applicationCommands.fetch();
-    return applicationCommands;
+    const manager = guildId ? (yield client.guilds.fetch(guildId)).commands : client.application.commands;
+    const existing = yield manager.fetch();
+    return { manager, existing: [...existing.values()] };
   });
 }
 
@@ -229,6 +223,26 @@ function isUnchanged(existing, command) {
     true
   );
 }
+function syncCommands(_0, _1, _2) {
+  return __async(this, arguments, function* ({ manager, existing }, commands, log) {
+    const isLocal = (current) => commands.some((command) => sameCommand(current, command));
+    const changes = [];
+    for (const command of commands) {
+      const current = existing.find((candidate) => sameCommand(candidate, command));
+      if (!current) changes.push(`\u2705 Registered command "${command.name}".`);
+      else if (!isUnchanged(current, command)) changes.push(`\u{1F501} Edited command "${command.name}".`);
+    }
+    const kept = existing.filter(
+      (current) => current.type === ApplicationCommandType2.PrimaryEntryPoint && !isLocal(current)
+    );
+    for (const current of existing) {
+      if (!kept.includes(current) && !isLocal(current)) changes.push(`\u{1F5D1} Removed command "${current.name}".`);
+    }
+    if (!changes.length) return;
+    yield manager.set([...commands, ...kept]);
+    for (const change of changes) log.info(change);
+  });
+}
 function registerCommands(_0) {
   return __async(this, arguments, function* ({
     client,
@@ -237,28 +251,22 @@ function registerCommands(_0) {
     logger
   }) {
     const log = logger != null ? logger : console;
+    const commands = localCommands.filter((command) => !command.deleted);
+    const publicCommands = commands.filter((command) => !command.devOnly).map(apiCommand);
+    const devCommands = commands.filter((command) => command.devOnly).map(apiCommand);
+    let scope = "global";
     try {
-      const applicationCommands = yield getAppCommands(client, testServer);
-      const existing = [...applicationCommands.cache.values()];
-      const commands = localCommands.filter((command) => !command.deleted).map(apiCommand);
-      const isLocal = (current) => commands.some((command) => sameCommand(current, command));
-      const changes = [];
-      for (const command of commands) {
-        const current = existing.find((candidate) => sameCommand(candidate, command));
-        if (!current) changes.push(`\u2705 Registered command "${command.name}".`);
-        else if (!isUnchanged(current, command)) changes.push(`\u{1F501} Edited command "${command.name}".`);
+      const global = yield getAppCommands(client);
+      scope = "test server";
+      const guild = testServer ? yield getAppCommands(client, testServer) : void 0;
+      scope = "global";
+      yield syncCommands(global, publicCommands, log);
+      if (guild) {
+        scope = "test server";
+        yield syncCommands(guild, devCommands, log);
       }
-      const kept = existing.filter(
-        (current) => current.type === ApplicationCommandType2.PrimaryEntryPoint && !isLocal(current)
-      );
-      for (const current of existing) {
-        if (!kept.includes(current) && !isLocal(current)) changes.push(`\u{1F5D1} Removed command "${current.name}".`);
-      }
-      if (!changes.length) return;
-      yield applicationCommands.set([...commands, ...kept]);
-      for (const change of changes) log.info(change);
     } catch (error) {
-      log.error(`Couldn't register commands: ${error}`);
+      log.error(`Couldn't register commands (${scope}): ${error}`);
     }
   });
 }
@@ -298,6 +306,15 @@ var CommandHandler = class {
   _commandsInit() {
     return __async(this, null, function* () {
       const commands = yield buildCommandTree(this._commandsPath);
+      for (const command of commands) {
+        if (!command.devOnly || command.deleted) continue;
+        if (!this._testServer) {
+          throw new Error(`Command "${command.name}" is devOnly, so "testServer" is required to register it.`);
+        }
+        if (command.type === ApplicationCommandType3.PrimaryEntryPoint) {
+          throw new Error(`Command "${command.name}" is an Entry Point command, so it can't be devOnly.`);
+        }
+      }
       this._commands = commands;
       this._commandsByKey = new Map(commands.map((command) => [commandKey(command.type, command.name), command]));
     });
@@ -375,6 +392,10 @@ var CommandHandler = class {
       if (!interaction.isCommand() && !interaction.isAutocomplete()) return;
       const command = this._commandsByKey.get(commandKey(interaction.commandType, interaction.commandName));
       if (!command) return;
+      if (command.devOnly && interaction.commandGuildId !== this._testServer) {
+        this._log.warn(`"${command.name}" is devOnly and was used outside the test server, so it didn't run.`);
+        return;
+      }
       if (interaction.isAutocomplete()) {
         try {
           yield (_a = command.autocomplete) == null ? void 0 : _a.call(command, { interaction, client: this._client, handler: this });

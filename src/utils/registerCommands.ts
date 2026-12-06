@@ -54,10 +54,40 @@ function isUnchanged(existing: ApplicationCommand, command: Record<string, any>)
   );
 }
 
+// One bulk overwrite of one list (global or one guild's): new files are registered,
+// changed ones edited, and commands with no file removed. Nothing is sent when they match.
+async function syncCommands(
+  { manager, existing }: { manager: any; existing: ApplicationCommand[] },
+  commands: Record<string, any>[],
+  log: Logger
+) {
+  const isLocal = (current: ApplicationCommand) => commands.some((command) => sameCommand(current, command));
+
+  const changes: string[] = [];
+  for (const command of commands) {
+    const current = existing.find((candidate) => sameCommand(candidate, command));
+    if (!current) changes.push(`✅ Registered command "${command.name}".`);
+    else if (!isUnchanged(current, command)) changes.push(`🔁 Edited command "${command.name}".`);
+  }
+
+  // An Activity's Entry Point command can't be left out of a bulk overwrite
+  const kept = existing.filter(
+    (current) => current.type === ApplicationCommandType.PrimaryEntryPoint && !isLocal(current)
+  );
+  for (const current of existing) {
+    if (!kept.includes(current) && !isLocal(current)) changes.push(`🗑 Removed command "${current.name}".`);
+  }
+
+  if (!changes.length) return;
+  await manager.set([...commands, ...kept]);
+  for (const change of changes) log.info(change);
+}
+
 /**
- * Makes Discord's commands match the command files in one bulk overwrite: new files
- * are registered, changed ones edited, and commands with no file (or `deleted: true`)
- * removed. Nothing is sent when they already match.
+ * Makes Discord's commands match the command files: `devOnly` commands go to the
+ * `testServer` guild only, every other command is global. A command moved from one to
+ * the other is removed from the old place, since each list is overwritten whole. Both
+ * lists are fetched before either is written, so an unreachable guild changes nothing.
  */
 export async function registerCommands({
   client,
@@ -71,32 +101,22 @@ export async function registerCommands({
   logger?: Logger;
 }) {
   const log = logger ?? console;
+  const commands = localCommands.filter((command) => !command.deleted);
+  const publicCommands = commands.filter((command) => !command.devOnly).map(apiCommand);
+  const devCommands = commands.filter((command) => command.devOnly).map(apiCommand);
 
+  let scope = 'global';
   try {
-    const applicationCommands = await getAppCommands(client, testServer);
-    const existing: ApplicationCommand[] = [...applicationCommands.cache.values()];
-    const commands = localCommands.filter((command) => !command.deleted).map(apiCommand);
-    const isLocal = (current: ApplicationCommand) => commands.some((command) => sameCommand(current, command));
-
-    const changes: string[] = [];
-    for (const command of commands) {
-      const current = existing.find((candidate) => sameCommand(candidate, command));
-      if (!current) changes.push(`✅ Registered command "${command.name}".`);
-      else if (!isUnchanged(current, command)) changes.push(`🔁 Edited command "${command.name}".`);
+    const global = await getAppCommands(client);
+    scope = 'test server';
+    const guild = testServer ? await getAppCommands(client, testServer) : undefined;
+    scope = 'global';
+    await syncCommands(global, publicCommands, log);
+    if (guild) {
+      scope = 'test server';
+      await syncCommands(guild, devCommands, log);
     }
-
-    // An Activity's Entry Point command can't be left out of a bulk overwrite
-    const kept = existing.filter(
-      (current) => current.type === ApplicationCommandType.PrimaryEntryPoint && !isLocal(current)
-    );
-    for (const current of existing) {
-      if (!kept.includes(current) && !isLocal(current)) changes.push(`🗑 Removed command "${current.name}".`);
-    }
-
-    if (!changes.length) return;
-    await applicationCommands.set([...commands, ...kept]);
-    for (const change of changes) log.info(change);
   } catch (error) {
-    log.error(`Couldn't register commands: ${error}`);
+    log.error(`Couldn't register commands (${scope}): ${error}`);
   }
 }
