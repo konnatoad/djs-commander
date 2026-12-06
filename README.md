@@ -38,7 +38,7 @@ new CommandHandler({
   commandsPath: path.join(__dirname, 'commands'),
   eventsPath: path.join(__dirname, 'events'),
   validationsPath: path.join(__dirname, 'validations'), // needs commandsPath
-  testServer: 'TEST_SERVER_ID', // register in this guild instead of globally
+  testServer: 'TEST_SERVER_ID', // the guild that gets `devOnly` commands; required if there are any
   logger: console, // anything with info, warn and error; console when left out
 });
 
@@ -83,6 +83,16 @@ commands work the same way, without a description. An `autocomplete` function ge
 same `{ interaction, client, handler }` for autocomplete interactions. Anything else the
 file exports (like `devOnly`) stays on the command, for validations to read.
 
+A command that exports `devOnly: true` is registered in the `testServer` guild only, and
+it only runs there. Every other command is global. Startup fails when a `devOnly` command
+(not `deleted`) exists and `testServer` is not set, and an Entry Point command can't be
+`devOnly`. If the `testServer` can't be fetched, nothing changes: an old global copy of a
+command that just became `devOnly` stays visible, but it doesn't run. If the guild
+overwrite itself fails after the global one succeeded, the command is gone until the next
+successful start.
+Changing or removing `testServer` leaves the commands in the old guild; remove them there
+first.
+
 ### Subcommands
 
 Instead of `run`, export `subcommands`: a function per subcommand, and for a subcommand
@@ -118,7 +128,8 @@ names the file.
 ### Registration
 
 When the client is ready, the commands are compared with what Discord has, and if
-anything differs they're all sent in one bulk overwrite. The log says what changed:
+anything differs the list is sent in one bulk overwrite (one for the global commands, one
+for the `devOnly` commands in the `testServer`). The log says what changed:
 
 ```
 ✅ Registered command "ping".

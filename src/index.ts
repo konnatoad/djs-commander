@@ -64,6 +64,16 @@ export class CommandHandler {
 
   async _commandsInit() {
     const commands = await buildCommandTree(this._commandsPath);
+    for (const command of commands) {
+      if (!command.devOnly || command.deleted) continue;
+      if (!this._testServer) {
+        throw new Error(`Command "${command.name}" is devOnly, so "testServer" is required to register it.`);
+      }
+      // Discord only allows Entry Point commands globally
+      if (command.type === ApplicationCommandType.PrimaryEntryPoint) {
+        throw new Error(`Command "${command.name}" is an Entry Point command, so it can't be devOnly.`);
+      }
+    }
     this._commands = commands;
     this._commandsByKey = new Map(commands.map((command) => [commandKey(command.type, command.name), command]));
   }
@@ -147,6 +157,11 @@ export class CommandHandler {
 
       const command = this._commandsByKey.get(commandKey(interaction.commandType, interaction.commandName));
       if (!command) return;
+      // A global copy left over from before the command became devOnly must not run
+      if (command.devOnly && interaction.commandGuildId !== this._testServer) {
+        this._log.warn(`"${command.name}" is devOnly and was used outside the test server, so it didn't run.`);
+        return;
+      }
       if (interaction.isAutocomplete()) {
         try {
           await command.autocomplete?.({ interaction, client: this._client, handler: this });

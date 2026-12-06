@@ -20,7 +20,7 @@ export interface CommandHandlerOptions {
   commandsPath?: string;
   eventsPath?: string;
   validationsPath?: string;
-  /** A guild id: commands are registered there instead of globally. */
+  /** A guild id: `devOnly` commands are registered there only, and nowhere else. Required while any `devOnly` command isn't `deleted`. */
   testServer?: string;
   /** Where the handler logs; console when it's left out. */
   logger?: Logger;

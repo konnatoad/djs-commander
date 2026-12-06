@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 
+## 2.0.0 - 2026-12-06
+
+### Breaking
+
+- testServer no longer gets every command. Only devOnly commands are registered there, all other commands are global and are removed from the testServer guild
+- A devOnly command (not deleted) without testServer stops startup and names the command
+- An Entry Point command can't be devOnly, startup stops
+
+### Added
+
+- devOnly commands only run in the testServer. A use anywhere else is logged as a warning and nothing runs
+
+### Changed
+
+- Global and testServer commands are each sent in their own bulk overwrite, and both are fetched before either is written
+
 ## 1.0.1 - 2026-10-31
 
 ### Fixed
